@@ -72,12 +72,15 @@ def catalog():
     return Catalog()
 
 
-@pytest.fixture()
-def buyer(client, caplog):
-    """A registered + verified buyer. Returns (headers, user_id, email)."""
-    email = f"b{uuid.uuid4().hex[:8]}@x.com"
+_USER_EMAIL = "t@x.com"
+_USER_PASSWORD = "Passw0rd!x"
+
+
+def _register_and_verify(client, caplog, full_name, email, password):
+    """Register a user, verify via OTP, and return (access_token, user_id)."""
     with caplog.at_level("WARNING", logger="markethub.auth"):
-        r = client.post("/api/v1/auth/register", json={"full_name": "Test Buyer", "email": email, "password": "Passw0rd!x"})
+        r = client.post("/api/v1/auth/register",
+                        json={"full_name": full_name, "email": email, "password": password})
         assert r.status_code == 201, r.text
         vt = r.json()["data"]["verificationToken"]
         code = re.search(r"OTP for email \S+: (\d{6})", caplog.text).group(1)
@@ -87,4 +90,58 @@ def buyer(client, caplog):
     tok = r.json()["data"]["accessToken"]
     uid = client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {tok}"}).json()["data"]["id"]
     client.cookies.clear()
+    return tok, uid
+
+
+@pytest.fixture()
+def buyer(client, caplog):
+    """A registered + verified buyer. Returns (headers, user_id, email)."""
+    email = f"b{uuid.uuid4().hex[:8]}@x.com"
+    tok, uid = _register_and_verify(client, caplog, "Test Buyer", email, "Passw0rd!x")
     return {"Authorization": f"Bearer {tok}"}, uid, email
+
+
+@pytest.fixture()
+def user(client, caplog):
+    """A registered + verified user with a fixed email/password.
+
+    Returns a dict with keys: email, id, password.
+    The fixed email (t@x.com) lets tests make hard-coded assertions about
+    the response body (e.g. body["user"]["email"] == "t@x.com").
+    """
+    tok, uid = _register_and_verify(client, caplog, "Test User", _USER_EMAIL, _USER_PASSWORD)
+    return {"email": _USER_EMAIL, "id": uid, "password": _USER_PASSWORD}
+
+
+@pytest.fixture()
+def login(client, user):
+    """Returns a callable that POSTs to /auth/login with the test user's credentials.
+
+    Usage::
+
+        def test_something(login, user):
+            r = login()                        # default credentials
+            r = login(email="other@x.com")     # override email
+            r = login(remember=True)           # set remember_me flag
+    """
+    def _login(*, email=None, password=None, remember=False):
+        return client.post("/api/v1/auth/login", json={
+            "email": email or user["email"],
+            "password": password or user["password"],
+            "remember_me": remember,
+        })
+    return _login
+
+
+@pytest.fixture()
+def auth_header(client, user):
+    """Bearer-token Authorization header dict for the test user.
+
+    Performs a login and returns ``{"Authorization": "Bearer <access_token>"}``.
+    """
+    r = client.post("/api/v1/auth/login",
+                    json={"email": user["email"], "password": user["password"]})
+    assert r.status_code == 200, r.textg
+    token = r.json()["access_token"]
+    client.cookies.clear()
+    return {"Authorization": f"Bearer {token}"}
